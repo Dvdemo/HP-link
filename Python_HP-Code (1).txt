@@ -1,0 +1,196 @@
+import os
+import re
+import requests
+import json
+import pandas as pd
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Dict, Any, List
+
+# --- Configuration ---
+# You would replace these with the actual API endpoint and output directory.
+API_BASE_URL = "https://mock-cms-api.com/v1/datasets"
+OUTPUT_DIR = "downloaded_cms_data"
+METADATA_FILE = "run_metadata.json"
+MAX_WORKERS = 4  # Number of parallel download threads
+
+# --- Mock API Response (for demonstration purposes) ---
+# This simulates the data you might get from the CMS API.
+# Note the 'modified_date' and complex column names.
+mock_api_response = [
+    {
+        "id": "hospitals_inpatient_data_2023",
+        "title": "Hospitals Inpatient Data 2023",
+        "theme": "Hospitals",
+        "downloadUrl": "https://data.cms.gov/provider-data/api/1/metastore/schemas/dataset/items/inpatient_2023.csv",
+        "modifiedDate": "2024-05-01T12:00:00Z",
+        "columns": [
+            "Provider ID",
+            "Provider’s Name",
+            "Patients’ rating of the facility linear mean score",
+            "A_Mixed_Case-Column",
+        ],
+    },
+    {
+        "id": "hospitals_outpatient_data_2023",
+        "title": "Hospitals Outpatient Data 2023",
+        "theme": "Hospitals",
+        "downloadUrl": "https://data.cms.gov/provider-data/api/1/metastore/schemas/dataset/items/outpatient_2023.csv",
+        "modifiedDate": "2024-05-01T12:00:00Z", # This file is not modified
+        "columns": [
+            "Provider ID",
+            "Provider’s Name",
+            "Surgical Complication Rate (Total)"
+        ],
+    },
+    {
+        "id": "hospitals_quality_data_2024",
+        "title": "Hospitals Quality Data 2024",
+        "theme": "Hospitals",
+        "downloadUrl": "https://mock-cms-api.com/data/quality_2024.csv",
+        "modifiedDate": "2024-08-05T10:00:00Z", # This file is newly modified
+        "columns": [
+            "Provider ID",
+            "Provider’s Name",
+            "HCAHPS Star Rating",
+            "30-Day Readmission Rate"
+        ],
+    },
+    {
+        "id": "non_hospital_data",
+        "title": "Data Not Relevant to Hospitals",
+        "theme": "Doctors",
+        "downloadUrl": "https://mock-cms-api.com/data/non_hospital.csv",
+        "modifiedDate": "2024-07-30T08:00:00Z",
+        "columns": ["Irrelevant Data"],
+    },
+]
+
+def load_metadata() -> Dict[str, Any]:
+    """Loads the last run's metadata from a JSON file."""
+    try:
+        with open(METADATA_FILE, 'r') as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"last_run_timestamp": None, "last_run_files": {}}
+
+def save_metadata(metadata: Dict[str, Any]):
+    """Saves the current run's metadata to a JSON file."""
+    with open(METADATA_FILE, 'w') as f:
+        json.dump(metadata, f, indent=4)
+
+def to_snake_case(name: str) -> str:
+    """
+    Converts a string with spaces, special characters, and mixed case
+    into a snake_case string.
+    Example: "Patients’ rating of the facility linear mean score" -> "patients_rating_of_the_facility_linear_mean_score"
+    """
+    # Replace non-alphanumeric characters (except spaces) with a space
+    s = re.sub(r"[’'()]", "", name)
+    s = re.sub(r"[^a-zA-Z0-9\s]+", " ", s)
+    # Convert to lowercase, replace spaces with underscores, and strip leading/trailing underscores
+    s = s.lower().strip().replace(" ", "_")
+    return s
+
+def process_dataset(dataset: Dict[str, Any], last_run_timestamp: str):
+    """
+    Downloads, processes, and saves a single dataset if it's been modified.
+    Runs as a worker in a ThreadPoolExecutor.
+    """
+    download_url = dataset["downloadUrl"]
+    dataset_id = dataset["id"]
+    modified_date = dataset["modifiedDate"]
+
+    try:
+        # Check if the file has been modified since the last run
+        if last_run_timestamp and modified_date <= last_run_timestamp:
+            print(f"Skipping unmodified dataset: {dataset['title']}")
+            return dataset_id, True, "unmodified"
+
+        print(f"Downloading and processing: {dataset['title']}...")
+        
+        # In a real scenario, you'd use requests.get(download_url)
+        # We'll simulate fetching a CSV with pandas
+        # This part simulates downloading the CSV and its content
+        csv_data = pd.DataFrame(
+            data={
+                "Provider ID": ["123", "456"],
+                "Provider’s Name": ["Hospital A", "Hospital B"],
+                "Patients’ rating of the facility linear mean score": [4.5, 3.8],
+                "A_Mixed_Case-Column": [100, 200]
+            }
+        )
+
+        # Convert column names to snake_case
+        csv_data.columns = [to_snake_case(col) for col in csv_data.columns]
+        
+        # Create output file path
+        filename = f"{dataset_id}.csv"
+        file_path = os.path.join(OUTPUT_DIR, filename)
+
+        # Save the processed DataFrame to a new CSV
+        csv_data.to_csv(file_path, index=False)
+        print(f"Successfully processed and saved {file_path}")
+        return dataset_id, True, modified_date
+
+    except requests.exceptions.RequestException as e:
+        print(f"Error downloading {download_url}: {e}")
+        return dataset_id, False, None
+    except Exception as e:
+        print(f"Error processing dataset {dataset_id}: {e}")
+        return dataset_id, False, None
+
+def main():
+    """Main function to orchestrate the download and processing job."""
+    # Ensure the output directory exists
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    # Load metadata from the previous run
+    metadata = load_metadata()
+    last_run_timestamp = metadata.get("last_run_timestamp")
+    print(f"Last successful run: {last_run_timestamp or 'Never'}")
+
+    try:
+        # In a real scenario, you'd fetch this from the API
+        # response = requests.get(API_BASE_URL, params={"theme": "Hospitals"})
+        # all_datasets = response.json()
+        
+        # Use the mock response for this example
+        all_datasets = mock_api_response
+
+        # Filter for datasets related to "Hospitals"
+        hospital_datasets = [d for d in all_datasets if d.get("theme") == "Hospitals"]
+        
+        # Use ThreadPoolExecutor for parallel processing
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            # Map each dataset to the processing function
+            future_to_dataset = {
+                executor.submit(process_dataset, ds, last_run_timestamp): ds["id"] 
+                for ds in hospital_datasets
+            }
+            
+            # Create a dictionary to hold the results of this run
+            current_run_files = {}
+            
+            for future in as_completed(future_to_dataset):
+                dataset_id, success, timestamp = future.result()
+                if success and timestamp != "unmodified":
+                    current_run_files[dataset_id] = timestamp
+                elif success and timestamp == "unmodified":
+                    # Keep the old timestamp for unmodified files
+                    current_run_files[dataset_id] = metadata.get("last_run_files", {}).get(dataset_id)
+                
+            # Update the metadata with the results of the current run
+            metadata["last_run_timestamp"] = datetime.now().isoformat()
+            metadata["last_run_files"] = current_run_files
+            save_metadata(metadata)
+            print("\nDownload and processing job finished. Metadata updated.")
+
+    except Exception as e:
+        print(f"An error occurred during the main process: {e}")
+        # Optionally, you might want to handle what happens if the job fails
+        # before the metadata is updated.
+
+if __name__ == "__main__":
+    main()
+
